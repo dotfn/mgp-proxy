@@ -5,7 +5,8 @@
   "main": "src/index.ts",
   "scripts": {
     "start": "npx tsx src/index.ts",
-    "start:docker": "tsx src/index.ts"
+    "start:docker": "tsx src/index.ts",
+    "setup:bridge": "sh bridge/setup.sh"
   },
   "dependencies": {
     "@hono/node-server": "2.0.8",

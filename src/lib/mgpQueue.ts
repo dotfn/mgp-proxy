@@ -12,7 +12,7 @@
  */
 
 import { fetchMgpDirect, isMgpDirectEnabled } from "./mgpDirect.js";
-import { fetchMgpWeb, isMgpWebEnabled } from "./mgpWeb.js";
+import { fetchMgpBridge, isMgpBridgeEnabled } from "./mgpBridge.js";
 import { recordBreakerState, recordMgp } from "../stats.js";
 
 // ---------------------------------------------------------------------------
@@ -196,10 +196,12 @@ async function callMgpProxy(body: string): Promise<unknown> {
 // ---------------------------------------------------------------------------
 
 async function doFetch(body: string): Promise<unknown> {
-    // Transporte por defecto: el WS web. El camino V670 (mgpDirect) quedó
-    // detrás de MGP_TRANSPORT=v670 porque Cloudflare lo tiene con 429
-    // permanente — se conserva por si algún día se libera esa regla.
-    if (isMgpWebEnabled()) return fetchMgpWeb(body);
+    // Transporte por defecto: el WS web vía el bridge Python (Scrapling +
+    // patchright resuelve Cloudflare, ver mgpBridge.ts). El camino V670
+    // (mgpDirect) quedó detrás de MGP_TRANSPORT=v670 porque Cloudflare lo
+    // tiene con 429 permanente — se conserva por si algún día se libera esa
+    // regla.
+    if (isMgpBridgeEnabled()) return fetchMgpBridge(body);
     return isMgpDirectEnabled() ? fetchMgpDirect(body) : callMgpProxy(body);
 }
 
@@ -286,17 +288,40 @@ export async function enqueueMgp(
             const message = (e as Error).message;
             const m = message.match(/(\d{3})/);
             const status = m ? Number(m[1]) : 0;
-            onError(status, message);
             recordMgp({ at: Date.now(), ok: false, status, message });
+
+            // "bridge_busy" es la cola interna del bridge rechazando de una
+            // por saturación (ver mgpBridge.ts): ni siquiera se intentó
+            // hablar con MGP, así que no es evidencia de que MGP esté
+            // fallando. Contarlo acá abriría el circuit breaker por una
+            // congestión nuestra, no de MGP.
+            //
+            // "bridge_initializing" es lo mismo pero por el otro lado: el
+            // bridge está resolviendo el challenge de Cloudflare en segundo
+            // plano y rechaza rápido para que index.ts sirva stale en vez de
+            // dejar al usuario esperando ~20s. Tampoco llegamos a hablar con
+            // MGP, así que tampoco dice nada sobre su salud -- y como pasa en
+            // cada renovación, contarlo abriría el breaker cada 9 minutos.
+            if (message.startsWith("bridge_busy") || message.startsWith("bridge_initializing")) {
+                if (breakerState === "half-open") halfOpenProbeInFlight = false;
+                throw e;
+            }
+
+            onError(status, message);
             throw e;
         }
     })();
 
     // Registrar en singleflight y limpiar al resolver.
     inflight.set(body, promise);
+    // `.finally()` devuelve una promise derivada que replica el rechazo de
+    // `promise`; `promise` en sí la maneja bien quien la espera más abajo
+    // (`return promise`), pero esta copia queda huérfana sin este catch, y
+    // Node la reporta como unhandledRejection cada vez que el fetch falla
+    // (medido: bridge_timeout, circuit_open, etc.).
     promise.finally(() => {
         inflight.delete(body);
-    });
+    }).catch(() => {});
 
     return promise;
 }
